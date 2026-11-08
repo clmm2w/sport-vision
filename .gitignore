@@ -1,0 +1,14 @@
+.DS_Store
+.venv/
+__pycache__/
+/models/*.task
+/videos/
+/output/
+/gym-data/
+
+# Local review materials and private configuration
+/docs/system-review/
+.env
+.env.*
+!.env.example
+*.py[cod]
