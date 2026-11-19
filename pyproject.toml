@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sport-vision"
+version = "0.1.0"
+description = "体育视觉计数试测客户端"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "mediapipe==0.10.35",
+  "opencv-contrib-python==4.14.0.94",
+  "Pillow==13.0.0",
+  "av==19.0.2",
+]
+
+[project.optional-dependencies]
+desktop = ["PySide6-Essentials"]
+gpu = ["onnxruntime-directml==1.20.1; sys_platform == 'win32'"]
+dev = ["ruff"]
+
+[project.scripts]
+sport-vision = "sport_vision.desktop.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"sport_vision.resources" = ["*.cs", "*.png", "licenses/*.txt"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = [".venv", "models", "output", "gym-data", "client-data", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

@@ -2,6 +2,8 @@
 .venv/
 __pycache__/
 /models/*.task
+/models/*.onnx
+/models/*.download
 /videos/
 /output/
 /gym-data/
@@ -12,3 +14,9 @@ __pycache__/
 .env.*
 !.env.example
 *.py[cod]
+
+# Python package/build and developer caches
+*.egg-info/
+/build/
+/dist/
+.ruff_cache/
