@@ -12,12 +12,44 @@ import numpy as np
 
 from sport_vision.media.live_preview import LivePreview, render_preview
 from sport_vision.exercises.situp_counter import Landmark
-from sport_vision.cli.preview import infer_live
+from sport_vision.cli.preview import infer_live, select_video_points
 from sport_vision.media.situp_recording import AsyncAttemptVideo
 from sport_vision.media.video_encoder import VideoEncoder
 
 
 class LivePreviewTests(unittest.TestCase):
+    def test_review_suggestion_stays_on_its_frame_and_requires_a_click(self):
+        image = np.zeros((80, 160, 3), np.uint8)
+        landing = (1.0, image)
+        player = Mock(next_frame=Mock(return_value=(1.04, image)), previous_frame=Mock())
+        player.previous_frame.return_value = landing
+        keys = iter((13, ord("d"), ord("a"), 13))
+
+        def wait_key(_delay):
+            key = next(keys)
+            if key == 13 and show.call_count == 4:
+                mouse = install_mouse.call_args.args[1]
+                mouse(cv2.EVENT_LBUTTONDOWN, 70, 40, 0, None)
+            return key
+
+        with (
+            patch("cv2.namedWindow"),
+            patch("cv2.destroyWindow"),
+            patch("cv2.setMouseCallback") as install_mouse,
+            patch("cv2.getWindowProperty", return_value=1),
+            patch("cv2.imshow") as show,
+            patch("cv2.waitKey", side_effect=wait_key),
+        ):
+            selected = select_video_points(
+                "复核", player, landing, ("点击鞋底触地点。",), suggestion=(40.0, 28.0)
+            )
+
+        self.assertEqual(show.call_count, 4)
+        self.assertIs(selected[0], landing)
+        self.assertEqual(selected[1], [(70.0, 40.0)])
+        pixels = [tuple(call.args[1][28, 40]) for call in show.call_args_list]
+        self.assertEqual(pixels, [(0, 165, 255), (0, 165, 255), (0, 0, 0), (0, 165, 255)])
+
     def test_preview_scales_landmarks_without_mutating_source_or_coordinates(self):
         raw = np.zeros((1440, 2560, 3), np.uint8)
         points = [Landmark(1280, 720, 0.9)]

@@ -22,8 +22,11 @@ from sport_vision.desktop.widgets import VideoPreview
 class PlaybackWidget(QWidget):
     error = Signal(str)
     closed = Signal()
+    frame_changed = Signal(object)
 
-    def __init__(self, path: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, path: str, parent: QWidget | None = None, *, preview: VideoPreview | None = None
+    ) -> None:
         super().__init__(parent)
         self.jobs = BackgroundJobs(self)
         self.decoder = None
@@ -33,9 +36,10 @@ class PlaybackWidget(QWidget):
         self.playing = False
         self.closing = False
         self.busy = False
+        self.frame_locked = False
         self.anchor_pts = 0.0
         self.anchor_time = 0.0
-        self.preview = VideoPreview()
+        self.preview = preview if preview is not None else VideoPreview()
         self.play_button = QPushButton("播放")
         self.previous_button = QPushButton("上一帧")
         self.next_button = QPushButton("下一帧")
@@ -98,14 +102,17 @@ class PlaybackWidget(QWidget):
         self.duration = float(metadata.get("duration") or 0)
         if frame is not None:
             self._show(frame)
-        self._set_controls(not self.closing)
+        self._set_controls(not self.closing and not self.frame_locked)
 
     def _show(self, item) -> None:
+        if self.frame_locked or self.closing:
+            return
         self.position, frame = item
         self.preview.set_frame(frame)
         if not self.progress.isSliderDown():
             self.progress.setValue(round(self.position / max(self.duration, 0.001) * 1000))
         self.time_label.setText(f"{self._time(self.position)} / {self._time(self.duration)}")
+        self.frame_changed.emit(item)
 
     @staticmethod
     def _time(value: float) -> str:
@@ -119,7 +126,7 @@ class PlaybackWidget(QWidget):
     def toggle_play(self) -> None:
         if self.playing:
             self.pause()
-        elif self.decoder is not None and not self.closing and not self.busy:
+        elif self.decoder is not None and not (self.closing or self.busy or self.frame_locked):
             self.playing = True
             self.play_button.setText("暂停")
             self._reset_anchor()
@@ -127,6 +134,12 @@ class PlaybackWidget(QWidget):
     def pause(self) -> None:
         self.playing = False
         self.play_button.setText("播放")
+
+    def lock_frame(self, locked: bool) -> None:
+        """固定当前显示的画面，忽略未返回的跳转结果。"""
+        self.frame_locked = locked
+        self.pause()
+        self._set_controls(not locked and not self.closing and self.decoder is not None)
 
     def _tick(self) -> None:
         if not self.playing or self.closing:
@@ -155,7 +168,7 @@ class PlaybackWidget(QWidget):
     def step(self, direction: int) -> None:
         self.pause()
         self.pending = None
-        if self.busy or self.decoder is None or self.closing:
+        if self.busy or self.decoder is None or self.closing or self.frame_locked:
             return
         self.busy = True
         position = self.position
@@ -170,7 +183,7 @@ class PlaybackWidget(QWidget):
     def seek(self) -> None:
         self.pause()
         self.pending = None
-        if self.decoder is None or self.closing:
+        if self.decoder is None or self.closing or self.frame_locked:
             return
         target = self.duration * self.progress.value() / 1000
         self.busy = True

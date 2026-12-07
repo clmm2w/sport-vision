@@ -117,6 +117,17 @@ class DesktopTests(unittest.TestCase):
         gc.collect()
         self.temp.cleanup()
 
+    def test_long_jump_uses_the_desktop_data_directory_from_its_sidebar_entry(self):
+        navigation = self.window.navigation
+        row = next(i for i in range(navigation.count()) if navigation.item(i).text() == "立定跳远")
+        navigation.setCurrentRow(row)
+        with patch("sport_vision.desktop.long_jump.LongJumpReviewDialog") as dialog:
+            self.window._open_long_jump()
+        dialog.assert_called_once_with(
+            self.window, output=Path(self.temp.name) / "long-jump-reviews"
+        )
+        dialog.return_value.exec.assert_called_once_with()
+
     def test_inputs_lock_through_pullup_and_require_teacher_disposition(self):
         record = {"attempt_id": "one", "count": 3}
         for phase in ("prep", "waiting", "awaiting_bar", "confirming", "running", "saving"):

@@ -207,6 +207,8 @@ class StationWindow(QMainWindow):
         self.recording_test.closed.connect(self._recording_test_finished_close)
         self.pages.addWidget(self.recording_test)
         self.navigation.addItem("录像测试")
+        self.pages.addWidget(self._long_jump_page())
+        self.navigation.addItem("立定跳远")
         self.frame_timer = QTimer(self)
         self.frame_timer.setInterval(33)
         self.frame_timer.timeout.connect(self._show_latest_frame)
@@ -1240,6 +1242,36 @@ class StationWindow(QMainWindow):
             self.record_message.setText("本轮没有可回看的录像。")
             return
         dialog = PlaybackDialog(str(path), self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _long_jump_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 24, 24, 24)
+        button = QPushButton("打开跳远录像复核")
+        button.setProperty("primary", True)
+        button.clicked.connect(self._open_long_jump)
+        self.long_jump_message = _label()
+        self.long_jump_message.hide()
+        layout.addWidget(button, alignment=Qt.AlignLeft)
+        layout.addWidget(self.long_jump_message)
+        layout.addStretch()
+        return page
+
+    def _open_long_jump(self) -> None:
+        if (
+            self.state.get("phase") in ACTIVE_PHASES
+            or self._recording_test_busy()
+            or any(panel.busy for panel in self.sync_panels)
+        ):
+            self.long_jump_message.setText("请在当前测试保存完成后打开跳远录像复核。")
+            self.long_jump_message.show()
+            return
+        from sport_vision.desktop.long_jump import LongJumpReviewDialog
+
+        self.long_jump_message.hide()
+        dialog = LongJumpReviewDialog(self, output=self.data_dir / "long-jump-reviews")
         dialog.exec()
         dialog.deleteLater()
 
