@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import cv2
 import numpy as np
 
 from sport_vision.application.controller import (
@@ -18,6 +19,7 @@ from sport_vision.application.controller import (
 from sport_vision.application.situp_camera import CameraAttempt
 from sport_vision.camera.camera_frames import CameraFrame
 from sport_vision.exercises.pullup_session import Observation
+from sport_vision.exercises.situp_counter import Landmark
 from sport_vision.storage.client_records import ClientRecords
 from sport_vision.vision.pose_worker import PoseResult
 from tests.helpers.poses import core, pose
@@ -196,6 +198,7 @@ class StationControllerTests(unittest.TestCase):
                 feed=_Feed,
                 situp_worker=_Worker,
                 pullup_worker=_Worker,
+                jump_rope_worker=_Worker,
                 records=_RecoverableRecords,
                 recorder=self._recorder,
                 speaker=self._speaker,
@@ -224,7 +227,9 @@ class StationControllerTests(unittest.TestCase):
         self.speakers.append(speaker)
         return speaker
 
-    def _frame(self, captured=None, *, stream="camera-a", shape=(200, 300, 3)):
+    def _frame(self, captured=None, *, stream="camera-a", shape=None):
+        if shape is None:
+            shape = (300, 320, 3) if self.controller._exercise == "jump_rope" else (200, 300, 3)
         self.sequence += 1
         return CameraFrame(
             self.clock.now if captured is None else captured,
@@ -319,6 +324,151 @@ class StationControllerTests(unittest.TestCase):
     def _pullup_frames(self, observation, count) -> None:
         for _ in range(count):
             self._infer(observation, now=self.clock.now + 0.1)
+
+    def _rope_frame(self, captured, *, lift=0, segment=None, holding_rope=False):
+        self.clock.now = captured
+        sample = self._frame()
+        if segment:
+            cv2.line(sample[1], *segment, (0, 225, 0), 2)
+        if holding_rope:
+            points = np.array(
+                [(140, 205), (151, 249), (164, 260), (178, 262), (193, 255), (208, 222)],
+                dtype=np.int32,
+            )
+            cv2.polylines(sample[1], [points], False, (0, 225, 0), 2)
+        pose = [Landmark(160, 50, 1)] * 33
+        for index, x, y in (
+            (11, 155, 65),
+            (12, 165, 65),
+            (23, 155, 165),
+            (24, 165, 165),
+            (29, 149, 258),
+            (30, 155, 258),
+            (31, 167, 265),
+            (32, 169, 265),
+        ):
+            pose[index] = Landmark(x, y - lift, 1)
+        self.controller._feed.latest = sample
+        self.controller._tick()
+        self.controller._worker.results.append(self._result([pose], sample=sample))
+        self.controller._tick()
+
+    def _pass_jump_rope_preflight(self):
+        session = self.controller._session
+        baseline = self.clock.now
+        for ms in range(20, 2501, 20):
+            self._rope_frame(baseline + ms / 1000, holding_rope=True)
+            if session.phase == "prep":
+                return session
+        self.fail(f"站稳并手持跳绳后未进入倒数：{session.feedback}")
+
+    def test_jump_rope_waits_for_a_visible_rope_then_starts_countdown_without_a_jump(self):
+        attempt_id = self._prepare("jump_rope")
+        for ms in range(20, 1501, 20):
+            self._rope_frame(100 + ms / 1000)
+        session = self.controller._session
+        self.assertEqual(session.phase, "waiting")
+        self.assertIsNone(session.detected_rope_hue)
+        self.assertIn("绳色", self.controller._feedback)
+
+        self._pass_jump_rope_preflight()
+        self.controller._publish(force=True)
+        state = next(value for kind, value in reversed(self.events) if kind == "state")
+        self.assertEqual(state["jump_rope_setup"]["detected_facing"], "right")
+        self.assertAlmostEqual(state["jump_rope_setup"]["detected_rope_hue"], 60, delta=3)
+        self.assertFalse(state["jump_rope_setup"]["editable"])
+        self.assertIsNone(self.controller._records.get(attempt_id)["started_at"])
+
+    def _start_jump_rope(self, voice=None):
+        session = self._pass_jump_rope_preflight()
+        countdown_at = self.clock.now
+        for ms in range(20, 3001, 20):
+            if voice is not None:
+                voice.busy = False
+            self._rope_frame(countdown_at + ms / 1000)
+        self.assertAlmostEqual(session.started_at - countdown_at, 3)
+        self.assertEqual(session.count, 0)
+        return session
+
+    def test_jump_rope_does_not_start_if_inference_stops_just_before_countdown_ends(self):
+        attempt_id = self._prepare("jump_rope")
+        session = self._pass_jump_rope_preflight()
+        countdown_at = self.clock.now
+        for ms in range(20, 2981, 20):
+            self._rope_frame(countdown_at + ms / 1000)
+        controller = self.controller
+        self.clock.now = countdown_at + 2.99
+        sample = self._frame()
+        controller._feed.latest = sample
+        controller._worker.results.append(
+            self._result(sample=sample, error=RuntimeError("模拟中断"))
+        )
+        controller._tick()
+        self.clock.now = countdown_at + 3.01
+        controller._tick()
+        self.assertIsNone(session.started_at)
+        self.assertEqual(session.phase, "waiting")
+        self.assertIn("姿态识别已停止", controller._feedback)
+        self.assertIsNone(controller._records.get(attempt_id)["count"])
+
+    def test_jump_rope_counts_and_archives_on_the_fixed_deadline_after_camera_failure(self):
+        attempt_id = self._prepare("jump_rope", speech=True)
+        self.assertEqual(self.controller._worker.options, {"num_poses": 2})
+        self.assertEqual(self.controller._session_values()["remaining"], 60)
+        voice = self.speakers[-1]
+        session = self._start_jump_rope(voice)
+        self.assertAlmostEqual(session.deadline - session.started_at, 60)
+        self.assertEqual(voice.spoken, ["3", "2", "1", "开始"])
+        segments = {
+            40: ((207, 225), (196, 250)),
+            60: ((146, 253), (174, 253)),
+            80: ((113, 227), (123, 251)),
+        }
+        for ms in range(20, 241, 20):
+            self._rope_frame(
+                session.started_at + ms / 1000,
+                lift=20 if 40 <= ms <= 100 else 0,
+                segment=segments.get(ms),
+            )
+        self.assertEqual(self.controller._session_values()["count"], 1)
+
+        self.controller._feed.error = "摄像头已断开"
+        self.clock.now = session.deadline
+        self.controller._tick()
+        record = self.controller._records.get(attempt_id)
+        self.assertEqual(
+            (record["exercise"], record["count"], record["elapsed"]), ("jump_rope", 1, 60)
+        )
+        self.assertEqual(record["end_reason"], "completed")
+        self.assertIn("摄像头已断开", record["review_reasons"])
+        self.assertTrue(self.recorders[-1].finished)
+        self.assertTrue(record["video_path"].endswith("original.mp4"))
+
+    def test_cancelled_jump_rope_preparation_saves_without_a_score(self):
+        attempt_id = self._prepare("jump_rope")
+        self.controller._dispatch("stop", {})
+        record = self.controller._records.get(attempt_id)
+        self.assertEqual(record["end_reason"], "early_stop")
+        self.assertIsNone(record["started_at"])
+        self.assertIsNone(record["count"])
+        self.assertTrue(self.recorders[-1].finished)
+
+    def test_jump_rope_uses_the_first_stop_time_and_keeps_pre_cutoff_passage(self):
+        attempt_id = self._prepare("jump_rope")
+        start = self._start_jump_rope().started_at
+        self._rope_frame(start + 0.040, lift=20, segment=((207, 225), (196, 250)))
+        self._rope_frame(start + 0.060, lift=20, segment=((146, 253), (174, 253)))
+        self.controller._dispatch("stop", {"cutoff": start + 0.070})
+        self._rope_frame(start + 0.080, lift=20, segment=((113, 227), (123, 251)))
+        self._rope_frame(start + 0.100)
+        self.controller._dispatch("stop", {"cutoff": start + 0.110})
+        self.assertIsNone(self.controller._records.get(attempt_id)["finished_at"])
+        self.clock.now = start + 0.430
+        self.controller._tick()
+        record = self.controller._records.get(attempt_id)
+        self.assertEqual(
+            (record["count"], record["elapsed"], record["end_reason"]), (1, 0.070, "early_stop")
+        )
 
     def test_pullup_short_cues_and_end_announcement_before_recording_finalizes(self) -> None:
         attempt = self._prepare("pullup", speech=True)

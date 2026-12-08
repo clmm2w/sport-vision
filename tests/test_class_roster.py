@@ -236,6 +236,20 @@ class ClassRosterTests(unittest.TestCase):
         self.finish(retry)
         self.assertEqual(self.roster.get_class(class_id)["completed"], 1)
 
+    def test_jump_rope_progress_and_retake_are_independent_of_other_exercises(self):
+        class_id = self.roster.import_students(self.members(1))[0]["class_id"]
+        self.finish(self.create_group(class_id)[0])
+        self.assertEqual(self.roster.next_students(class_id, "jump_rope")[0]["student_id"], "000")
+        original = self.records.create_attempt("jump_rope", "000", class_id=class_id)
+        self.assertEqual(self.roster.get_class(class_id, "jump_rope")["testing"], 1)
+        self.finish(original, count=75)
+        self.assertEqual(self.roster.get_class(class_id, "jump_rope")["completed"], 1)
+        self.roster.request_retake(original["attempt_id"])
+        self.assertEqual(self.roster.get_class(class_id, "jump_rope")["retake"], 1)
+        retry = self.records.create_attempt("jump_rope", "000", class_id=class_id)
+        self.assertEqual(retry["retry_of"], original["attempt_id"])
+        self.assertEqual(self.roster.get_class(class_id, "situp")["completed"], 1)
+
     def test_teacher_confirmed_interrupted_score_completes_class_but_unstarted_never_does(self):
         class_id = self.roster.import_students(self.members(2))[0]["class_id"]
         rows = self.create_group(class_id)

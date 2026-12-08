@@ -11,7 +11,7 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 from sport_vision.common.local_artifacts import atomic_text_output
-from sport_vision.common.ui_text import status_name
+from sport_vision.common.ui_text import exercise_name, status_name
 
 
 _LOCAL_TIMEZONE = timezone(timedelta(hours=8))
@@ -39,7 +39,6 @@ _CSV_COLUMNS = (
     "机位",
     "班级",
 )
-_EXERCISE_NAMES = {"situp": "仰卧起坐", "pullup": "引体向上"}
 
 
 def _now() -> str:
@@ -542,7 +541,7 @@ class ClientRecords:
                     record["attempt_id"],
                     record["student_id"],
                     record["student_name"],
-                    _EXERCISE_NAMES.get(record["exercise"], record["exercise"]),
+                    exercise_name(record["exercise"]),
                     record["device_name"],
                     record["created_at"],
                     record["started_at"],

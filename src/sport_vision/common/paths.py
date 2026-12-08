@@ -19,3 +19,4 @@ ROOT = _application_root()
 DEFAULT_MODEL = ROOT / "models" / "pose_landmarker_full.task"
 DEFAULT_FACE_MODEL = ROOT / "models" / "face_landmarker.task"
 CLIENT_DIR = ROOT / "output" / "client"
+JUMP_ROPE_DIR = ROOT / "output" / "jump-rope"

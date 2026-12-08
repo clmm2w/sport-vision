@@ -5,6 +5,7 @@ import shutil
 import threading
 import uuid
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QDate, QObject, QTimer, Qt, Signal
@@ -46,7 +47,7 @@ from sport_vision.desktop.jobs import BackgroundJobs
 from sport_vision.desktop.playback import PlaybackDialog
 from sport_vision.desktop.widgets import VideoPreview
 
-EXERCISES = (("仰卧起坐", "situp"), ("引体向上", "pullup"))
+EXERCISES = tuple((name, code) for code, name in ui_text.EXERCISE_NAMES.items())
 ACTIVE_PHASES = {"prep", "waiting", "awaiting_bar", "confirming", "running", "saving"}
 
 
@@ -60,12 +61,24 @@ def _label(text: str = "") -> QLabel:
     return label
 
 
-def _exercise_name(value: str) -> str:
-    return dict((code, name) for name, code in EXERCISES).get(value, value)
-
-
 def _status(value) -> str:
     return ui_text.status_name(str(value or "none"))
+
+
+def _rope_color_name(hue: int) -> str:
+    for upper, name in (
+        (10, "红色"),
+        (22, "橙色"),
+        (35, "黄色"),
+        (85, "绿色"),
+        (105, "青色"),
+        (135, "蓝色"),
+        (155, "紫色"),
+        (170, "粉色"),
+    ):
+        if hue < upper:
+            return name
+    return "红色"
 
 
 class ReviewDialog(QDialog):
@@ -113,6 +126,8 @@ class ReviewDialog(QDialog):
         form.addRow(
             "机器次数", _label("未开测" if record.get("count") is None else f"{record['count']} 次")
         )
+        if reasons := record.get("review_reasons"):
+            form.addRow("复核提示", _label("\n".join(reasons)))
         form.addRow("人工次数", self.count)
         form.addRow("复核结论", self.decision)
         form.addRow("原因", self.note)
@@ -295,7 +310,34 @@ class StationWindow(QMainWindow):
         bar_controls.addWidget(self.confirm_bar)
         bar_controls.addStretch()
         video_column.addLayout(bar_controls)
+
+        self.rope_controls = QWidget()
+        rope_controls = QHBoxLayout(self.rope_controls)
+        rope_controls.setContentsMargins(0, 0, 0, 0)
+        self.rope_facing = QComboBox()
+        self.rope_facing.addItem("自动识别", None)
+        self.rope_facing.addItem("朝画面右侧", "right")
+        self.rope_facing.addItem("朝画面左侧", "left")
+        self.rope_color = QComboBox()
+        self.rope_color.addItem("自动识别", None)
+        for name, hue in (("绿色", 60), ("红色", 0), ("蓝色", 120)):
+            self.rope_color.addItem(name, hue)
+        for text, field, longest_result in (
+            ("测试者朝向", self.rope_facing, "自动：朝画面右侧"),
+            ("绳色", self.rope_color, "自动：绿色"),
+        ):
+            # 为识别结果文字、控件内边距和下拉箭头预留宽度。
+            field.setMinimumWidth(field.fontMetrics().horizontalAdvance(longest_result) + 40)
+            field.currentIndexChanged.connect(self._rope_setup_changed)
+            label = QLabel(text)
+            label.setBuddy(field)
+            rope_controls.addWidget(label)
+            rope_controls.addWidget(field)
+        rope_controls.addStretch()
+        self.rope_controls.hide()
+        video_column.addWidget(self.rope_controls)
         body.addLayout(video_column, 1)
+
         side = QVBoxLayout()
         form = QFormLayout()
         self.exercise = QComboBox()
@@ -332,7 +374,7 @@ class StationWindow(QMainWindow):
         self.next_button = QPushButton("下一位")
         self.save_retry = QPushButton("重试保存")
         self.prepare_button.clicked.connect(self._prepare)
-        self.stop_button.clicked.connect(lambda: self.controller.command("stop"))
+        self.stop_button.clicked.connect(self._stop)
         self.confirm_button.clicked.connect(self._review_current)
         self.defer_button.clicked.connect(self._defer)
         self.next_button.clicked.connect(self._next)
@@ -671,6 +713,13 @@ class StationWindow(QMainWindow):
             self.choose_dir,
         ):
             widget.setEnabled(not locked and not self._closing)
+        rope_setup = self.state.get("jump_rope_setup")
+        if "jump_rope_setup" in state:
+            self._show_rope_setup(rope_setup)
+        for field in (self.rope_facing, self.rope_color):
+            field.setEnabled(
+                not self._closing and (not locked or bool(rope_setup and rope_setup["editable"]))
+            )
         self.prepare_button.setEnabled(
             connected
             and not active
@@ -710,6 +759,7 @@ class StationWindow(QMainWindow):
             self.feedback.setText(redact(state["feedback"]))
         self.device_summary.setText(self.current_device_name if connected else "尚未连接")
         pullup = self.exercise.currentData() == "pullup"
+        self.rope_controls.setVisible(self.exercise.currentData() == "jump_rope")
         self.mark_bar.setVisible(pullup)
         self.mark_region.setVisible(pullup)
         line, region = self._calibration_pair()
@@ -750,7 +800,7 @@ class StationWindow(QMainWindow):
             self.controller.command("set_exercise", exercise=self.exercise.currentData())
         if hasattr(self, "mark_bar"):
             self._clear_calibration_draft()
-            self._apply_state({})
+            self._apply_state({"exercise": self.exercise.currentData()})
         if hasattr(self, "quad") and self.single_roster.class_id:
             self.single_roster.refresh(assign=True)
 
@@ -758,6 +808,32 @@ class StationWindow(QMainWindow):
         return next(
             (panel for panel in self.sync_panels if panel.busy or panel.has_connections), None
         )
+
+    def _rope_setup_changed(self) -> None:
+        setup = self.state.get("jump_rope_setup")
+        if setup and setup["editable"]:
+            self.controller.command(
+                "configure_jump_rope",
+                facing=self.rope_facing.currentData(),
+                rope_hue=self.rope_color.currentData(),
+            )
+
+    def _show_rope_setup(self, setup: dict | None) -> None:
+        setup = setup or {}
+        facing = setup.get("detected_facing")
+        hue = setup.get("detected_rope_hue")
+        facing_result = {"left": "朝画面左侧", "right": "朝画面右侧"}.get(facing)
+        color_result = _rope_color_name(hue) if hue is not None else None
+        for field, key, detected in (
+            (self.rope_facing, "facing", facing_result),
+            (self.rope_color, "rope_hue", color_result),
+        ):
+            blocked = field.blockSignals(True)
+            field.setItemText(0, f"自动：{detected}" if detected else "自动识别")
+            if key in setup:
+                value = setup[key]
+                field.setCurrentIndex(0 if value is None else field.findData(value))
+            field.blockSignals(blocked)
 
     def _recording_test_busy(self) -> bool:
         panel = getattr(self, "recording_test", None)
@@ -777,6 +853,12 @@ class StationWindow(QMainWindow):
             return
         self._cancel_calibration()
         self._disposition = False
+        setup = {}
+        if self.exercise.currentData() == "jump_rope":
+            setup = dict(
+                jump_rope_facing=self.rope_facing.currentData(),
+                jump_rope_hue=self.rope_color.currentData(),
+            )
         self.controller.command(
             "prepare",
             student_id=self.student_id.text().strip(),
@@ -786,6 +868,7 @@ class StationWindow(QMainWindow):
             speech_enabled=self.speech_enabled.isChecked(),
             recording_dir=self.recording_dir.text().strip() or None,
             **({"class_id": roster.class_id} if roster.class_id else {}),
+            **setup,
         )
 
     def _next(self) -> None:
@@ -802,6 +885,12 @@ class StationWindow(QMainWindow):
         self.retry_of = None
         self._disposition = False
         self.student_id.setFocus()
+
+    def _stop(self) -> None:
+        if self.exercise.currentData() == "jump_rope":
+            self.controller.command("stop", cutoff=monotonic())
+        else:
+            self.controller.command("stop")
 
     def _defer(self) -> None:
         self._disposition = True
@@ -1211,7 +1300,7 @@ class StationWindow(QMainWindow):
                 str(record.get("created_at", ""))[:19].replace("T", " "),
                 record.get("student_id", ""),
                 record.get("student_name", ""),
-                _exercise_name(record.get("exercise", "")),
+                ui_text.exercise_name(record.get("exercise", "")),
                 "—" if record.get("count") is None else str(record["count"]),
                 "—" if record.get("confirmed_count") is None else str(record["confirmed_count"]),
                 _status(record.get("end_reason") or record.get("phase")),

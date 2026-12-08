@@ -107,8 +107,9 @@ class CameraSpeech:
 class TestSpeech:
     """Finish control cues in order; coalesce counts and protect complete results."""
 
-    def __init__(self, speech):
+    def __init__(self, speech, *, countdown_seconds=5):
         self.speech = speech
+        self._countdown_seconds = countdown_seconds
         self.pending = None
         self.protect_start = False
         self.finished = False
@@ -169,7 +170,7 @@ class TestSpeech:
         if self._countdown_next is None:
             if remaining <= 0:
                 return
-            self._countdown_next = 5
+            self._countdown_next = self._countdown_seconds
         for second in range(self._countdown_next, max(1, remaining) - 1, -1):
             self._controls.append(("countdown", str(second)))
         self._countdown_next = min(self._countdown_next, max(0, remaining - 1))

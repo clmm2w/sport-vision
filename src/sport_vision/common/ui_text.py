@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
+EXERCISE_NAMES = {"situp": "仰卧起坐", "pullup": "引体向上", "jump_rope": "跳绳"}
 STATUS_NAMES = {
     "idle": "待机",
     "prep": "准备中",
@@ -55,6 +56,10 @@ STATUS_NAMES = {
     "cuda_decode": "显卡硬解",
     "software_decode": "CPU 解码",
 }
+
+
+def exercise_name(code: str) -> str:
+    return EXERCISE_NAMES.get(code, code)
 
 
 def status_name(value):

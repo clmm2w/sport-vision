@@ -6,7 +6,9 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from tests.helpers.cameras import BlockingCapture
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import numpy as np
 
 from sport_vision.camera.camera_feed import CameraFeed, reserve_camera
 
@@ -90,6 +92,28 @@ except ValueError:
                 self.assertTrue(capture.released.is_set())
                 with reserve_camera(0):
                     pass
+
+    def test_opt_in_read_grace_recovers_after_initial_and_intermediate_empty_reads(self):
+        feed = CameraFeed(0, read_grace=1)
+        image = np.zeros((8, 12, 3), dtype=np.uint8)
+        other = np.ones_like(image)
+
+        def stop_after_frames():
+            yield False, None
+            yield True, image
+            yield False, None
+            feed._stop.set()
+            yield True, other
+
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        capture.read.side_effect = stop_after_frames()
+        with patch("sport_vision.camera.camera_feed.open_camera", return_value=capture), feed:
+            feed._thread.join(timeout=2)
+            self.assertEqual(feed.error, "")
+            self.assertEqual(feed.latest.sequence, 2)
+        capture.release.assert_called_once()
 
     def test_network_authentication_failure_stops_retry_and_hides_password(self):
         import av

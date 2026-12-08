@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from sport_vision.common.ui_text import EXERCISE_NAMES
 from sport_vision.storage.client_records import ClientRecords, _now, class_attempt_status
 
 
@@ -121,8 +122,8 @@ class ClassRoster:
         return [self.get_class(class_id) for class_id in identifiers]
 
     def get_class(self, class_id: str, exercise: str = "situp") -> dict[str, Any]:
-        if exercise not in {"situp", "pullup"}:
-            raise ValueError("请选择仰卧起坐或引体向上。")
+        if exercise not in EXERCISE_NAMES:
+            raise ValueError("请选择有效的测试项目。")
         with self.records._connection() as connection:
             connection.execute("BEGIN")
             row = connection.execute(

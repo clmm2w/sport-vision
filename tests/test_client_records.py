@@ -226,6 +226,26 @@ class ClientRecordsTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.records.export_csv(output)
 
+    def test_jump_rope_export_includes_reviewed_count_and_video(self) -> None:
+        previous = self.records.create_attempt("situp", "001", "小明")
+        self.finish(previous["attempt_id"], count=12)
+        attempt_id = self.records.create_attempt("jump_rope", "001", "小明")["attempt_id"]
+        video = str(self.directory / "original.mp4")
+        self.finish(
+            attempt_id, count=15, review_reasons=["一次跳跃出现多个过绳信号"], video_path=video
+        )
+        reopened = ClientRecords(self.path)
+        reopened.review(attempt_id, 16, "回放确认")
+        output = self.directory / "跳绳成绩.csv"
+        reopened.export_csv(output, {"exercise": "jump_rope"})
+        with output.open(encoding="utf-8-sig", newline="") as stream:
+            (row,) = csv.DictReader(stream)
+        self.assertEqual(row["项目"], "跳绳")
+        self.assertEqual((row["机器次数"], row["人工确认次数"]), ("15", "16"))
+        self.assertEqual(row["复核原因"], "一次跳跃出现多个过绳信号")
+        self.assertEqual((row["录像路径"], row["录像状态"]), (video, "已保存"))
+        self.assertEqual(reopened.get(previous["attempt_id"])["count"], 12)
+
     def test_failed_export_leaves_no_partial_file_and_database_remains_usable(self) -> None:
         attempt_id = self.records.create_attempt("situp")["attempt_id"]
         output = self.directory / "失败.csv"

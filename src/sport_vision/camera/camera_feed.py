@@ -75,11 +75,15 @@ class CameraFeed:
         *,
         decode_max_side: int | None = None,
         hardware_decode: bool = False,
+        read_grace: float = 0,
     ) -> None:
         if decode_max_side is not None and (
             type(decode_max_side) is not int or decode_max_side <= 0
         ):
             raise ValueError("解码画面边长必须是正整数。")
+        if not isfinite(read_grace) or read_grace < 0:
+            raise ValueError("读帧重试时间必须为有限非负数。")
+        self._read_grace = read_grace
         self.latest = None
         self.error = ""
         self.fps = 50.0
@@ -254,10 +258,16 @@ class CameraFeed:
                 previous = None
                 token = uuid4().hex
                 sequence = 0
+                read_deadline = monotonic() + self._read_grace
                 while not self._stop.is_set():
                     ok, frame = capture.read()
                     if not ok:
+                        if monotonic() < read_deadline:
+                            self._stop.wait(0.05)
+                            continue
                         raise RuntimeError("摄像头已断开，或无法读取画面。")
+                    if self._read_grace:
+                        read_deadline = monotonic() + self._read_grace
                     self.note_received_frame()
                     if previous is None or not np.array_equal(frame, previous):
                         sequence += 1

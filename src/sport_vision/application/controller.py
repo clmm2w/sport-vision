@@ -12,6 +12,12 @@ from time import monotonic
 from typing import Any
 
 from sport_vision.application.diagnostics import configure_logging, redact
+from sport_vision.application.jump_rope_desktop import (
+    COUNTDOWN_SECONDS,
+    DRAIN_SECONDS,
+    POST_CUTOFF_SECONDS,
+    JumpRopeSession,
+)
 from sport_vision.application.situp_camera import CameraAttempt
 from sport_vision.camera.camera_feed import CameraFeed
 from sport_vision.camera.camera_frames import received_time, stream_identity
@@ -20,7 +26,7 @@ from sport_vision.common.diagnostics import exception_details
 from sport_vision.common.overlay import draw_overlay
 from sport_vision.common.paths import CLIENT_DIR, DEFAULT_FACE_MODEL, DEFAULT_MODEL
 from sport_vision.common.frame_rate import FrameRate
-from sport_vision.common.ui_text import status_name
+from sport_vision.common.ui_text import EXERCISE_NAMES, status_name
 from sport_vision.exercises.pullup_session import PullUpSession
 from sport_vision.media.stream_recording import camera_recording
 from sport_vision.speech.situp_speech import CameraSpeech, TestSpeech, situp_result_announcement
@@ -42,6 +48,7 @@ class ControllerServices:
     records: Callable[..., Any] = ClientRecords
     recorder: Callable[..., Any] = camera_recording
     speaker: Callable[..., Any] = CameraSpeech
+    jump_rope_worker: Callable[..., Any] = QueuedPoseWorker
 
 
 class CommandRejected(ValueError):
@@ -259,7 +266,10 @@ class StationController:
                 "测试异常，计时继续：原因=%s；诊断=%s", reason, self._diagnostic_context()
             )
             self._session.review(reason)
-        self._feedback = f"{reason}；计时继续，请老师复核"
+        if self._exercise == "jump_rope" and self._session.started_at is None:
+            self._feedback = f"{reason}；请检查后重新站稳"
+        else:
+            self._feedback = f"{reason}；计时继续，请老师复核"
 
     def _require_idle(self) -> None:
         if self._active or self._phase == "saving":
@@ -275,6 +285,8 @@ class StationController:
             self._set_exercise(args["exercise"])
         elif name == "prepare":
             self._prepare(**args)
+        elif name == "configure_jump_rope":
+            self._configure_jump_rope(**args)
         elif name == "arm_group":
             if not self._synchronised or not self._active:
                 raise CommandRejected("当前机位未在同步准备阶段。")
@@ -366,8 +378,8 @@ class StationController:
             worker.close()
 
     def _set_exercise(self, exercise: str) -> None:
-        if exercise not in ("situp", "pullup"):
-            raise CommandRejected("请选择仰卧起坐或引体向上。")
+        if exercise not in EXERCISE_NAMES:
+            raise CommandRejected("请选择有效的测试项目。")
         self._close_worker()
         self._exercise = exercise
         self._session = None
@@ -392,12 +404,14 @@ class StationController:
                 situp_candidates=True,
                 _max_side=960,
             )
-        else:
+        elif exercise == "pullup":
             self._worker = self._services.pullup_worker(
                 DEFAULT_MODEL, DEFAULT_FACE_MODEL, PullUpSession().config
             )
+        else:
+            self._worker = self._services.jump_rope_worker(DEFAULT_MODEL, num_poses=2)
         self._worker.__enter__()
-        self._feedback = "正在加载识别模型" if exercise == "situp" else "请确认横杠和测试区"
+        self._feedback = "请确认横杠和测试区" if exercise == "pullup" else "正在加载识别模型"
         self._phase = "ready" if self._latest is not None else "connecting"
 
     def _set_bar(
@@ -448,6 +462,8 @@ class StationController:
         synchronised: bool = False,
         attempt_record: dict[str, Any] | None = None,
         class_id: str | None = None,
+        jump_rope_facing: str | None = None,
+        jump_rope_hue: int | None = None,
     ) -> None:
         self._require_idle()
         if synchronised and (not self._managed or self._exercise != "situp"):
@@ -460,6 +476,12 @@ class StationController:
             raise CommandRejected("请先确认横杠和测试区。")
         if not self._model_ready or self._worker is None:
             raise CommandRejected("请等待识别模型就绪。")
+        rope_session = None
+        if self._exercise == "jump_rope":
+            try:
+                rope_session = JumpRopeSession(facing=jump_rope_facing, rope_hue=jump_rope_hue)
+            except ValueError as error:
+                raise CommandRejected(str(error)) from error
         self._attempt = attempt_record or self._records.create_attempt(
             self._exercise,
             student_id.strip(),
@@ -491,18 +513,26 @@ class StationController:
             )
             self._session.start(self._clock())
             self._session.start_allowed = not synchronised
+        elif rope_session is not None:
+            self._session = rope_session
         else:
             self._session = PullUpSession()
         if speech_enabled:
             self._ensure_speaker()
         elif self._speaker is not None and self._speaker.busy:
             self._speaker.stop()
-        self._cues = TestSpeech(self._speaker) if speech_enabled and self._speaker else None
+        self._cues = None
+        if speech_enabled and self._speaker:
+            self._cues = TestSpeech(
+                self._speaker, **({"countdown_seconds": COUNTDOWN_SECONDS} if rope_session else {})
+            )
         now = self._clock()
         if self._exercise == "situp":
             self._worker.flush(reset_model=False)
             if self._cues:
                 self._cues.event("countdown", "5")
+        elif self._exercise == "jump_rope":
+            self._worker.flush(reset_model=False)
         else:
             self._worker.reset()
         self._phase = "prep" if self._exercise == "situp" else "waiting"
@@ -534,6 +564,15 @@ class StationController:
                 self._error(self._video_start_error)
         self._checkpoint(force=True)
 
+    def _configure_jump_rope(self, facing: str | None, rope_hue: int | None) -> None:
+        if not self._active or self._exercise != "jump_rope" or self._session.phase != "waiting":
+            raise CommandRejected("请在跳绳准备期间调整朝向和绳色。")
+        try:
+            self._session.configure(facing=facing, rope_hue=rope_hue)
+        except ValueError as error:
+            raise CommandRejected(str(error)) from error
+        self._feedback = self._session.feedback
+
     def _session_values(self) -> dict[str, Any]:
         now = self._clock()
         if self._session is None:
@@ -544,7 +583,7 @@ class StationController:
                 phase=self._phase,
                 review_reasons=[],
                 end_reason="",
-                remaining=60 if self._exercise == "situp" else None,
+                remaining=60 if self._exercise != "pullup" else None,
             )
         if self._exercise == "situp":
             state = self._session.snapshot(now, finalize=False)
@@ -559,6 +598,16 @@ class StationController:
             )
         session = self._session
         started = session.started_at is not None
+        if self._exercise == "jump_rope":
+            return dict(
+                count=session.count if started else None,
+                elapsed=session.elapsed(now),
+                started=started,
+                phase=session.phase,
+                review_reasons=list(session.reviews),
+                end_reason=session.reason,
+                remaining=session.remaining(now),
+            )
         return dict(
             count=session.count if started else None,
             elapsed=session.elapsed(now - self._origin),
@@ -607,11 +656,17 @@ class StationController:
     def _stop(self, cutoff: float | None = None, review_reason: str = "") -> None:
         if not self._active:
             return
-        self._stop_at = cutoff if cutoff is not None else self._clock()
+        if self._stop_at is None or self._exercise != "jump_rope":
+            stop_at = cutoff if cutoff is not None else self._clock()
+            if self._exercise == "jump_rope" and self._session.phase == "prep":
+                self._advance_jump_rope(stop_at)
+            self._stop_at = stop_at
         if review_reason:
             self._session.review(review_reason)
+        if self._exercise == "jump_rope":
+            self._session.set_cutoff(self._stop_at)
         if not self._session_values()["started"]:
-            self._finish("early_stop" if self._exercise == "situp" else "manual")
+            self._finish("manual" if self._exercise == "pullup" else "early_stop")
         else:
             self._feedback = "正在处理结束前的识别画面"
 
@@ -621,10 +676,12 @@ class StationController:
         now = self._clock()
         if self._stop_at is not None and reason in ("early_stop", "manual"):
             now = min(now, self._stop_at)
+        if self._exercise == "jump_rope" and self._session.deadline is not None:
+            now = min(now, self._session.deadline)
         if review_reason:
             self._session.review(review_reason)
         if reason:
-            if self._exercise == "situp":
+            if self._exercise != "pullup":
                 self._session.finish(reason, now)
             else:
                 self._session.finish(now - self._origin, reason)
@@ -655,7 +712,7 @@ class StationController:
         if self._exercise == "pullup":
             self._pullup_events()
         if self._worker is not None:
-            if self._exercise == "situp":
+            if self._exercise != "pullup":
                 self._worker.flush(reset_model=False)
             else:
                 self._worker.reset()
@@ -709,6 +766,14 @@ class StationController:
                 review=bool(values["review_reasons"]),
             )
             self._cues.event("finish", text)
+        elif self._cues and self._exercise == "jump_rope":
+            score = (
+                f"本次已确认{values['count']}次跳绳。"
+                if values["started"]
+                else "测试未开始，无成绩。"
+            )
+            review = "请老师复核成绩。" if values["review_reasons"] else ""
+            self._cues.event("finish", f"测试结束。{score}{review}")
         self._phase = "finished"
         self._stop_at = None
         self._last_display = None
@@ -775,10 +840,17 @@ class StationController:
                 return
         if not self._active:
             if self._attempt is None:
-                self._feedback = "已就绪，可以准备测试"
+                self._feedback = (
+                    "请手持跳绳，点击准备本轮"
+                    if self._exercise == "jump_rope"
+                    else "已就绪，可以准备测试"
+                )
             return
         sample = result.metadata
-        if self._stop_at is not None and sample[0] >= self._stop_at:
+        if self._exercise == "jump_rope":
+            if not self._session.accepts_frame(sample[0]):
+                return
+        elif self._stop_at is not None and sample[0] >= self._stop_at:
             return
         if self._exercise == "pullup" and self._session.started_at is not None:
             start_at = self._origin + self._session.started_at
@@ -786,7 +858,7 @@ class StationController:
                 return
         # Cold-start frames cannot establish readiness. A completed in-budget
         # pre-deadline frame is still accepted after the UI clock reaches zero.
-        if now - received_time(sample, sample[0]) > (0.75 if self._exercise == "situp" else 1.5):
+        if now - received_time(sample, sample[0]) > (1.5 if self._exercise == "pullup" else 0.75):
             self._feedback = "正在等待新的识别画面"
             return
         self._last_observed_at = sample[0]
@@ -799,6 +871,10 @@ class StationController:
                 )
             self._session.update(result.poses, sample[0], now)
             self._landmarks = self._session.landmarks
+            self._feedback = self._session.feedback
+        elif self._exercise == "jump_rope":
+            self._session.add_pose(sample[0], result.poses, now, image=sample[1])
+            self._landmarks = result.poses[0] if len(result.poses) == 1 else None
             self._feedback = self._session.feedback
         else:
             self._session.update(
@@ -828,7 +904,20 @@ class StationController:
                 self._session.snapshot(now, finalize=False).result,
                 running=after["phase"] == "running",
             )
-        if self._recorder is not None and getattr(self._recorder, "raw_stream", False):
+        if (
+            self._exercise == "jump_rope"
+            and self._cues
+            and (after["count"] or 0) > (before["count"] or 0)
+        ):
+            self._cues.event("count", str(after["count"]))
+        rope_cutoff = None
+        if self._exercise == "jump_rope" and self._session.deadline is not None:
+            rope_cutoff = min(self._session.deadline, self._stop_at or float("inf"))
+        if (
+            self._recorder is not None
+            and getattr(self._recorder, "raw_stream", False)
+            and (rope_cutoff is None or sample[0] < rope_cutoff)
+        ):
             self._recorder.note(
                 sample[0],
                 [self._feedback],
@@ -862,6 +951,9 @@ class StationController:
     def _advance_round(self, now: float) -> None:
         """只按单调时钟和主动结束请求收尾，短暂排空截止前的识别任务。"""
         if not self._active:
+            return
+        if self._exercise == "jump_rope":
+            self._advance_jump_rope(now)
             return
         if (
             self._exercise == "situp"
@@ -917,6 +1009,43 @@ class StationController:
             self._session.snapshot(deadline, finalize=True)
             self._finish()
 
+    def _advance_jump_rope(self, now: float) -> None:
+        session = self._session
+        if session.started_at is None:
+            was_counting_down = self._phase == "prep"
+            before = session.feedback
+            started = False
+            if self._worker is not None and self._model_ready:
+                started = session.advance_preparation(now)
+            elif session.phase == "prep":
+                session.invalidate_camera()
+            if session.feedback != before and self._worker is not None:
+                self._feedback = session.feedback
+            if self._cues:
+                if started or (was_counting_down and session.phase != "prep"):
+                    self._cues.cancel_preparation()
+                if started:
+                    self._cues.event("start", "开始")
+                elif session.phase == "prep":
+                    self._cues.event("countdown", str(session.remaining(now)))
+            self._checkpoint(force=started)
+            return
+
+        deadline = session.deadline
+        manual = self._stop_at is not None and self._stop_at < deadline
+        cutoff = self._stop_at if manual else deadline
+        if now < cutoff:
+            self._checkpoint()
+            return
+        self._feedback = "正在处理结束前的识别画面"
+        pending = self._worker is not None and self._worker.pending_before(self._last_timestamp)
+        drained = now - cutoff
+        if self._worker is not None and self._feed is not None and not self._feed.error:
+            if drained < POST_CUTOFF_SECONDS or (pending and drained < DRAIN_SECONDS):
+                return
+        review = "结束时仍有待识别画面，请复核录像" if pending else ""
+        self._finish("early_stop" if manual else "completed", review)
+
     def _tick_devices(self, now: float) -> None:
         if self._cues:
             self._cues.poll()
@@ -936,6 +1065,8 @@ class StationController:
                 if changed or resized:
                     if self._active:
                         self._round_issue("摄像头连接或分辨率已改变")
+                        if self._exercise == "jump_rope":
+                            self._session.invalidate_camera()
                     self._bar_line = self._test_region = None
                     self._model_ready = False
                     self._last_submit = self._result_frame = self._landmarks = None
@@ -951,6 +1082,8 @@ class StationController:
             if fault:
                 if self._active:
                     self._round_issue(fault)
+                    if self._exercise == "jump_rope" and self._session.started_at is None:
+                        self._session.invalidate_camera()
                 elif self._attempt is None:
                     self._phase, self._feedback = "error", fault
             if self._worker is not None and not fault:
@@ -963,6 +1096,12 @@ class StationController:
                         if self._active:
                             self._round_issue(f"识别异常：{redact(error)}")
                         self._close_worker()
+                        if (
+                            self._active
+                            and self._exercise == "jump_rope"
+                            and self._session.started_at is None
+                        ):
+                            self._feedback = "姿态识别已停止，请结束本轮后重新准备"
                 if self._worker is not None and self._active and self._exercise == "situp":
                     values = self._session_values()
                     if self._cues and values["phase"] == "prep":
@@ -972,18 +1111,27 @@ class StationController:
                 else:
                     reached = False
                 allow_submit = self._active or self._attempt is None
+                rope_attempt = self._exercise == "jump_rope" and self._active
                 if (
                     self._worker is not None
                     and latest is not None
                     and latest is not self._last_submit
                     and allow_submit
                     and not reached
-                    and self._stop_at is None
+                    and (self._stop_at is None or rope_attempt)
+                    and (not rope_attempt or self._session.accepts_frame(latest[0]))
                 ):
                     self._last_timestamp = max(
                         self._last_timestamp + 1, round((latest[0] - self._origin) * 1000)
                     )
                     if self._exercise == "situp":
+                        self._worker.submit(latest[1], self._last_timestamp, metadata=latest)
+                    elif self._exercise == "jump_rope":
+                        if rope_attempt:
+                            before = self._session.feedback
+                            self._session.add_frame(latest[0], latest[1])
+                            if self._session.feedback != before:
+                                self._feedback = self._session.feedback
                         self._worker.submit(latest[1], self._last_timestamp, metadata=latest)
                     elif self._bar_line is not None:
                         self._worker.submit(
@@ -999,15 +1147,22 @@ class StationController:
 
     def _display_and_record(self) -> None:
         now = self._clock()
+        sample = self._latest
+        jump_rope = self._exercise == "jump_rope"
         # 原码流录像单独接收所有包；只限制预览绘制，不限制采集或推理。
         usb_recording = (
             self._active
             and self._recorder is not None
             and not getattr(self._recorder, "raw_stream", False)
         )
-        if self._managed and not usb_recording and now - self._last_preview_at < 1 / 30:
+        if jump_rope and usb_recording:
+            self._write_usb_frame(sample, sample[1])
+        if self._active and self._recorder is not None and self._recorder.error:
+            self._recording_status = "failed"
+        if (
+            jump_rope or (self._managed and not usb_recording)
+        ) and now - self._last_preview_at < 1 / 30:
             return
-        sample = self._latest
         values = self._session_values()
         matching = self._result_frame is sample
         signature = (id(sample), matching, values["count"], self._phase, self._feedback)
@@ -1041,15 +1196,15 @@ class StationController:
         else:
             frame = frame.copy()
             draw_overlay(frame, landmarks, [self._feedback] if self._feedback else [])
-        if self._active and self._recorder is not None:
-            if not getattr(self._recorder, "raw_stream", False):
-                if sample is not getattr(self, "_last_recorded_frame", None):
-                    self._recorder.set_fps(self._feed.fps)
-                    self._recorder.write(frame, sample[0], self._exercise)
-                    self._last_recorded_frame = sample
-            if self._recorder.error:
-                self._recording_status = "failed"
+        if usb_recording and not jump_rope:
+            self._write_usb_frame(sample, frame)
         self._emit("frame", frame)
+
+    def _write_usb_frame(self, sample: Any, image: Any) -> None:
+        if sample is not self._last_recorded_frame:
+            self._recorder.set_fps(self._feed.fps)
+            self._recorder.write(image, sample[0], self._exercise)
+            self._last_recorded_frame = sample
 
     def _publish(self, *, force: bool = False) -> None:
         now = self._clock()
@@ -1086,6 +1241,17 @@ class StationController:
                 and (self._bar_line is None or self._test_region is None),
                 bar_line=self._bar_line,
                 test_region=self._test_region,
+                jump_rope_setup=(
+                    dict(
+                        facing=self._session.facing,
+                        rope_hue=self._session.rope_hue,
+                        detected_facing=self._session.detected_facing,
+                        detected_rope_hue=self._session.detected_rope_hue,
+                        editable=self._session.phase == "waiting",
+                    )
+                    if self._active and self._exercise == "jump_rope"
+                    else None
+                ),
                 stream_id=self._stream_id,
                 width=width,
                 height=height,
